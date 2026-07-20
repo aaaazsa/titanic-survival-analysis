@@ -1,0 +1,481 @@
+---
+title: "Titanic EDA"
+author: "Andy"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+## Goal
+
+This EDA file is for understanding the Titanic Kaggle dataset before modeling.
+
+Main questions:
+
+- What does each variable represent?
+- Which variables have missing values?
+- What is the overall survival rate?
+- How does survival differ by sex, passenger class, age, fare, family size, and embarkation port?
+- Which features look useful for a first model?
+
+## Setup
+
+```{r}
+library(tidyverse)
+library(scales)
+
+# The report lives in reports/, but paths below are written from the project root.
+knitr::opts_knit$set(root.dir = normalizePath(file.path(getwd(), "..")))
+```
+
+```{r}
+to_snake_case <- function(x) {
+  x %>%
+    str_replace_all("([a-z])([A-Z])", "\\1_\\2") %>%
+    str_replace_all("([A-Z]+)([A-Z][a-z])", "\\1_\\2") %>%
+    str_to_lower()
+}
+
+train <- read_csv("data/train.csv", show_col_types = FALSE) %>%
+  rename_with(to_snake_case)
+
+test <- read_csv("data/test.csv", show_col_types = FALSE) %>%
+  rename_with(to_snake_case)
+
+gender_submission <- read_csv("data/gender_submission.csv", show_col_types = FALSE) %>%
+  rename_with(to_snake_case)
+```
+
+## First Look
+
+```{r}
+glimpse(train)
+glimpse(test)
+```
+
+```{r}
+summary(train)
+```
+
+```{r}
+train %>%
+  slice_head(n = 10)
+```
+
+### Variable Notes
+
+- `passenger_id`: unique passenger id
+- `survived`: target variable, `0` = did not survive, `1` = survived
+- `pclass`: ticket class, `1` = upper, `2` = middle, `3` = lower
+- `name`: passenger name
+- `sex`: passenger sex
+- `age`: passenger age
+- `sib_sp`: number of siblings or spouses aboard
+- `parch`: number of parents or children aboard
+- `ticket`: ticket number
+- `fare`: ticket fare
+- `cabin`: cabin number
+- `embarked`: port of embarkation, `C` = Cherbourg, `Q` = Queenstown, `S` = Southampton
+
+## Data Size
+
+```{r}
+tibble(
+  dataset = c("train", "test", "gender_submission"),
+  rows = c(nrow(train), nrow(test), nrow(gender_submission)),
+  columns = c(ncol(train), ncol(test), ncol(gender_submission))
+)
+```
+
+## Missing Values
+
+```{r}
+missing_summary <- function(data) {
+  data %>%
+    summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+    pivot_longer(
+      cols = everything(),
+      names_to = "variable",
+      values_to = "missing_count"
+    ) %>%
+    mutate(
+      missing_rate = missing_count / nrow(data)
+    ) %>%
+    arrange(desc(missing_count))
+}
+
+missing_summary(train)
+```
+
+```{r}
+missing_summary(test)
+```
+
+```{r}
+missing_summary(train) %>%
+  filter(missing_count > 0) %>%
+  ggplot(aes(x = reorder(variable, missing_rate), y = missing_rate)) +
+  geom_col(fill = "#2f6f73") +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Missing Values in Training Data",
+    x = NULL,
+    y = "Missing rate"
+  )
+```
+
+Initial notes:
+
+- `cabin` has many missing values. It may be more useful as a flag like `has_cabin`.
+- `age` has meaningful missingness and probably needs imputation before modeling.
+- `embarked` has only a few missing values in training data.
+- `fare` has one missing value in test data.
+
+## Target Variable
+
+```{r}
+train %>%
+  count(survived) %>%
+  mutate(prop = n / sum(n))
+```
+
+```{r}
+train %>%
+  mutate(survived = factor(survived)) %>%
+  ggplot(aes(x = survived, fill = survived)) +
+  geom_bar(show.legend = FALSE) +
+  scale_fill_manual(values = c("0" = "#6b7280", "1" = "#2f6f73")) +
+  labs(
+    title = "Survival Count",
+    x = "Survived",
+    y = "Passengers"
+  )
+```
+
+## Categorical Variables
+
+### Survival by Sex
+
+```{r}
+train %>%
+  group_by(sex) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train %>%
+  group_by(sex) %>%
+  summarise(survival_rate = mean(survived), .groups = "drop") %>%
+  ggplot(aes(x = sex, y = survival_rate, fill = sex)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("female" = "#c85457", "male" = "#2f6f73")) +
+  labs(
+    title = "Survival Rate by Sex",
+    x = NULL,
+    y = "Survival rate"
+  )
+```
+
+### Survival by Passenger Class
+
+```{r}
+train %>%
+  group_by(pclass) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train %>%
+  group_by(pclass) %>%
+  summarise(survival_rate = mean(survived), .groups = "drop") %>%
+  mutate(pclass = factor(pclass)) %>%
+  ggplot(aes(x = pclass, y = survival_rate, fill = pclass)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("1" = "#2f6f73", "2" = "#d49a3a", "3" = "#6b7280")) +
+  labs(
+    title = "Survival Rate by Passenger Class",
+    x = "Passenger class",
+    y = "Survival rate"
+  )
+```
+
+### Survival by Embarked
+
+```{r}
+train %>%
+  group_by(embarked) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train %>%
+  filter(!is.na(embarked)) %>%
+  group_by(embarked) %>%
+  summarise(survival_rate = mean(survived), .groups = "drop") %>%
+  ggplot(aes(x = embarked, y = survival_rate, fill = embarked)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("C" = "#2f6f73", "Q" = "#d49a3a", "S" = "#6b7280")) +
+  labs(
+    title = "Survival Rate by Embarkation Port",
+    x = "Embarked",
+    y = "Survival rate"
+  )
+```
+
+## Numeric Variables
+
+```{r}
+train %>%
+  select(age, fare, sib_sp, parch) %>%
+  summary()
+```
+
+### Age
+
+```{r}
+train %>%
+  ggplot(aes(x = age)) +
+  geom_histogram(binwidth = 5, fill = "#2f6f73", color = "white", na.rm = TRUE) +
+  labs(
+    title = "Age Distribution",
+    x = "Age",
+    y = "Passengers"
+  )
+```
+
+```{r}
+train %>%
+  mutate(survived = factor(survived)) %>%
+  ggplot(aes(x = survived, y = age, fill = survived)) +
+  geom_boxplot(show.legend = FALSE, na.rm = TRUE) +
+  scale_fill_manual(values = c("0" = "#6b7280", "1" = "#2f6f73")) +
+  labs(
+    title = "Age by Survival",
+    x = "Survived",
+    y = "Age"
+  )
+```
+
+### Fare
+
+```{r}
+train %>%
+  ggplot(aes(x = fare)) +
+  geom_histogram(binwidth = 10, fill = "#2f6f73", color = "white") +
+  labs(
+    title = "Fare Distribution",
+    x = "Fare",
+    y = "Passengers"
+  )
+```
+
+```{r}
+train %>%
+  mutate(survived = factor(survived)) %>%
+  ggplot(aes(x = survived, y = fare, fill = survived)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_y_log10(labels = dollar_format()) +
+  scale_fill_manual(values = c("0" = "#6b7280", "1" = "#2f6f73")) +
+  labs(
+    title = "Fare by Survival",
+    x = "Survived",
+    y = "Fare, log scale"
+  )
+```
+
+## Feature Ideas
+
+Create a few simple features for exploration:
+
+- `family_size = sib_sp + parch + 1`
+- `is_alone = family_size == 1`
+- `has_cabin = !is.na(cabin)`
+- `title` from passenger name
+
+```{r}
+train_features <- train %>%
+  mutate(
+    family_size = sib_sp + parch + 1,
+    is_alone = family_size == 1,
+    has_cabin = !is.na(cabin),
+    title = str_extract(name, "(?<=, )[^.]+(?=\\.)")
+  )
+```
+
+### Family Size
+
+```{r}
+train_features %>%
+  group_by(family_size) %>%
+  summarise(
+    passengers = n(),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train_features %>%
+  group_by(family_size) %>%
+  summarise(survival_rate = mean(survived), .groups = "drop") %>%
+  ggplot(aes(x = family_size, y = survival_rate)) +
+  geom_line(color = "#2f6f73", linewidth = 1) +
+  geom_point(color = "#2f6f73", size = 2) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    title = "Survival Rate by Family Size",
+    x = "Family size",
+    y = "Survival rate"
+  )
+```
+
+### Traveling Alone
+
+```{r}
+train_features %>%
+  group_by(is_alone) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+### Cabin Flag
+
+```{r}
+train_features %>%
+  group_by(has_cabin) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+### Title
+
+```{r}
+train_features %>%
+  count(title, sort = TRUE)
+```
+
+```{r}
+train_features %>%
+  group_by(title) %>%
+  summarise(
+    passengers = n(),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  ) %>%
+  filter(passengers >= 5) %>%
+  arrange(desc(survival_rate))
+```
+
+## Interactions
+
+### Sex and Passenger Class
+
+```{r}
+train %>%
+  group_by(sex, pclass) %>%
+  summarise(
+    passengers = n(),
+    survivors = sum(survived),
+    survival_rate = mean(survived),
+    .groups = "drop"
+  )
+```
+
+```{r}
+train %>%
+  group_by(sex, pclass) %>%
+  summarise(survival_rate = mean(survived), .groups = "drop") %>%
+  mutate(pclass = factor(pclass)) %>%
+  ggplot(aes(x = pclass, y = survival_rate, fill = sex)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("female" = "#c85457", "male" = "#2f6f73")) +
+  labs(
+    title = "Survival Rate by Sex and Passenger Class",
+    x = "Passenger class",
+    y = "Survival rate",
+    fill = "Sex"
+  )
+```
+
+### Age, Sex, and Survival
+
+```{r}
+train %>%
+  mutate(survived = factor(survived)) %>%
+  ggplot(aes(x = age, fill = survived)) +
+  geom_histogram(binwidth = 5, alpha = 0.75, position = "identity", na.rm = TRUE) +
+  facet_wrap(~ sex) +
+  scale_fill_manual(values = c("0" = "#6b7280", "1" = "#2f6f73")) +
+  labs(
+    title = "Age Distribution by Sex and Survival",
+    x = "Age",
+    y = "Passengers",
+    fill = "Survived"
+  )
+```
+
+## First Conclusions
+
+Write notes here after running the report:
+
+- 
+- 
+- 
+
+## First Modeling Plan
+
+A conservative first model can use:
+
+- `sex`
+- `pclass`
+- `age`
+- `fare`
+- `sib_sp`
+- `parch`
+- `embarked`
+- `family_size`
+- `is_alone`
+- `has_cabin`
+- `title`
+
+Before modeling:
+
+- Impute missing `age`
+- Impute missing `fare` in test data
+- Fill missing `embarked`
+- Convert categorical variables to factors
+- Make sure train and test receive the same feature engineering steps

@@ -1,0 +1,24 @@
+.DS_Store
+.quarto/
+
+# Quarto and report outputs
+*.pdf
+*.html
+*_files/
+reports/*_files/
+
+# Temporary files
+*.log
+*.aux
+*.out
+*.toc
+*.tmp
+*.bak
+*.Rhistory
+.RData
+
+# Old or experimental submissions.
+# Keep outputs/submission_v2.csv tracked as the current submission.
+submission_*.csv
+!outputs/submission_v2.csv
+outputs/submission_v1.csv

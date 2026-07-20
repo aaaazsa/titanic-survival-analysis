@@ -1,0 +1,398 @@
+---
+title: "Titanic Model Comparison"
+author: "Andy"
+format:
+  pdf:
+    toc: true
+    number-sections: true
+execute:
+  warning: false
+  message: false
+---
+
+## Goal
+
+This notebook improves the first Titanic logistic regression model while keeping the project interpretable.
+
+The first Kaggle submission used:
+
+```r
+Survived ~ Sex + Pclass + Age + Fare
+```
+
+That is a good baseline, but it has three main weaknesses:
+
+- It reports training accuracy, not validation accuracy. Training accuracy can be too optimistic because the model is evaluated on the same data it learned from.
+- It ignores features that have a clear human meaning, such as family size, traveling alone, cabin availability, and social title.
+- It assumes the effect of one variable is the same for every passenger. For example, the effect of passenger class may differ by sex.
+
+The goal here is not to chase the leaderboard with a complex model. The goal is to learn whether simple, statistically meaningful features improve a logistic regression model.
+
+## Setup
+
+```{r}
+library(tidyverse)
+
+# The report lives in reports/, but paths below are written from the project root.
+knitr::opts_knit$set(root.dir = normalizePath(file.path(getwd(), "..")))
+```
+
+```{r}
+set.seed(2026)
+
+train_raw <- read_csv("data/train.csv", show_col_types = FALSE)
+test_raw <- read_csv("data/test.csv", show_col_types = FALSE)
+```
+
+## Train/Validation Split
+
+We split the Kaggle training data into two parts:
+
+- `analysis_train`: used to fit the models.
+- `validation`: used to estimate how well the models may generalize to new passengers.
+
+The split is stratified by `Survived`, meaning both sets keep a similar survival rate.
+
+```{r}
+analysis_ids <- train_raw %>%
+  group_by(Survived) %>%
+  slice_sample(prop = 0.8) %>%
+  ungroup() %>%
+  pull(PassengerId)
+
+analysis_train_raw <- train_raw %>%
+  filter(PassengerId %in% analysis_ids)
+
+validation_raw <- train_raw %>%
+  filter(!PassengerId %in% analysis_ids)
+
+tibble(
+  dataset = c("analysis_train", "validation"),
+  rows = c(nrow(analysis_train_raw), nrow(validation_raw)),
+  survival_rate = c(mean(analysis_train_raw$Survived), mean(validation_raw$Survived))
+)
+```
+
+## Feature Engineering
+
+The engineered features are simple and interpretable:
+
+- `FamilySize = SibSp + Parch + 1`: counts the passenger plus close family aboard.
+- `IsAlone`: marks passengers traveling without close family. Traveling alone may affect access to help and evacuation behavior.
+- `HasCabin`: marks whether a cabin number is recorded. Cabin information is often missing, but having it may proxy for class, location, or ticket quality.
+- `Title`: extracts social titles from names. `Mr`, `Mrs`, `Miss`, and `Master` capture age, gender, and social role. Rare titles are grouped together to avoid tiny categories.
+
+```{r}
+extract_title <- function(name) {
+  # Names look like "Braund, Mr. Owen Harris".
+  # First keep the text after the comma, then keep the text before the period.
+  after_comma <- str_split_fixed(name, ", ", 2)[, 2]
+  title <- str_split_fixed(after_comma, fixed("."), 2)[, 1]
+
+  case_when(
+    title == "Mr" ~ "Mr",
+    title == "Mrs" ~ "Mrs",
+    title == "Miss" ~ "Miss",
+    title == "Master" ~ "Master",
+    TRUE ~ "Rare"
+  )
+}
+
+prepare_titanic_data <- function(data, age_median, fare_median) {
+  data %>%
+    mutate(
+      Age = if_else(is.na(Age), age_median, Age),
+      Fare = if_else(is.na(Fare), fare_median, Fare),
+      Sex = factor(Sex),
+      Pclass = factor(Pclass),
+      FamilySize = SibSp + Parch + 1,
+      IsAlone = factor(if_else(FamilySize == 1, "Alone", "With family")),
+      HasCabin = factor(if_else(is.na(Cabin), "No cabin", "Has cabin")),
+      Title = factor(
+        extract_title(Name),
+        levels = c("Mr", "Mrs", "Miss", "Master", "Rare")
+      )
+    )
+}
+```
+
+For validation, the imputation values come only from `analysis_train_raw`. This prevents data leakage.
+
+```{r}
+validation_age_median <- median(analysis_train_raw$Age, na.rm = TRUE)
+validation_fare_median <- median(analysis_train_raw$Fare, na.rm = TRUE)
+
+analysis_train <- prepare_titanic_data(
+  analysis_train_raw,
+  age_median = validation_age_median,
+  fare_median = validation_fare_median
+)
+
+validation <- prepare_titanic_data(
+  validation_raw,
+  age_median = validation_age_median,
+  fare_median = validation_fare_median
+)
+```
+
+## Model Helpers
+
+Logistic regression predicts a probability of survival. We convert that probability into a class using a cutoff of `0.5`.
+
+```{r}
+validation_accuracy <- function(model, validation_data) {
+  predicted_probability <- predict(
+    model,
+    newdata = validation_data,
+    type = "response"
+  )
+
+  predicted_class <- if_else(predicted_probability >= 0.5, 1, 0)
+
+  mean(predicted_class == validation_data$Survived)
+}
+
+important_terms <- function(model, n = 8) {
+  coef(model) %>%
+    enframe(name = "term", value = "coefficient") %>%
+    filter(term != "(Intercept)") %>%
+    mutate(
+      odds_ratio = exp(coefficient),
+      absolute_coefficient = abs(coefficient)
+    ) %>%
+    arrange(desc(absolute_coefficient)) %>%
+    slice_head(n = n)
+}
+
+formula_text <- function(formula) {
+  paste(deparse(formula), collapse = " ")
+}
+```
+
+## Model 1: Baseline Logistic Regression
+
+Formula:
+
+```r
+Survived ~ Sex + Pclass + Age + Fare
+```
+
+This model asks whether survival can be explained by gender, ticket class, age, and fare.
+
+```{r}
+baseline_formula <- Survived ~ Sex + Pclass + Age + Fare
+
+baseline_model <- glm(
+  baseline_formula,
+  data = analysis_train,
+  family = "binomial"
+)
+
+baseline_accuracy <- validation_accuracy(baseline_model, validation)
+
+tibble(
+  model = "Baseline logistic regression",
+  formula = formula_text(baseline_formula),
+  validation_accuracy = baseline_accuracy
+)
+```
+
+```{r}
+important_terms(baseline_model)
+```
+
+Interpretation:
+
+- `Sex` is usually the strongest predictor because women had much higher survival rates.
+- `Pclass` matters because first-class passengers had better survival outcomes than third-class passengers.
+- `Age` can matter because children were treated differently during evacuation.
+- `Fare` is partly a proxy for class and cabin quality, but it is noisy.
+
+## Model 2: Logistic Regression With Engineered Features
+
+Formula:
+
+```r
+Survived ~ Sex + Pclass + Age + Fare + FamilySize + IsAlone + HasCabin + Title
+```
+
+This model adds interpretable information from the EDA.
+
+```{r}
+engineered_formula <- Survived ~ Sex + Pclass + Age + Fare +
+  FamilySize + IsAlone + HasCabin + Title
+
+engineered_model <- glm(
+  engineered_formula,
+  data = analysis_train,
+  family = "binomial"
+)
+
+engineered_accuracy <- validation_accuracy(engineered_model, validation)
+
+tibble(
+  model = "Logistic regression + engineered features",
+  formula = formula_text(engineered_formula),
+  validation_accuracy = engineered_accuracy
+)
+```
+
+```{r}
+important_terms(engineered_model)
+```
+
+Interpretation:
+
+- `Title` can improve the model because it summarizes social information that is not fully captured by `Sex` and `Age`.
+- `FamilySize` and `IsAlone` test whether traveling with family changed survival chances.
+- `HasCabin` is not really about the cabin itself. It is a missingness feature: recorded cabin data may indicate higher social class or better-known passenger information.
+
+Performance may improve if these variables capture real survival patterns. It may stay the same or decrease if the new variables duplicate existing predictors or add noise.
+
+## Model 3: Engineered Features Plus Interactions
+
+Formula:
+
+```r
+Survived ~ Sex * Pclass + Sex * Age + Fare + FamilySize + IsAlone + HasCabin + Title
+```
+
+An interaction means the effect of one variable depends on another variable.
+
+- `Sex * Pclass`: the class advantage may not be equally large for men and women.
+- `Sex * Age`: age may matter differently for men, women, and children.
+
+```{r}
+interaction_formula <- Survived ~ Sex * Pclass + Sex * Age +
+  Fare + FamilySize + IsAlone + HasCabin + Title
+
+interaction_model <- glm(
+  interaction_formula,
+  data = analysis_train,
+  family = "binomial"
+)
+
+interaction_accuracy <- validation_accuracy(interaction_model, validation)
+
+tibble(
+  model = "Logistic regression + engineered features + interactions",
+  formula = formula_text(interaction_formula),
+  validation_accuracy = interaction_accuracy
+)
+```
+
+```{r}
+important_terms(interaction_model)
+```
+
+Interpretation:
+
+- If `Sex:Pclass` terms are large, class has a different relationship with survival for men and women.
+- If `Sex:Age` is large, age changes survival probability differently depending on sex.
+- Interactions can help when the relationship is real, but they can hurt when the validation set is small because the model becomes more flexible.
+
+## Model Comparison
+
+```{r}
+model_comparison <- tibble(
+  model = c(
+    "Baseline logistic regression",
+    "Logistic regression + engineered features",
+    "Logistic regression + engineered features + interactions"
+  ),
+  formula = c(
+    formula_text(baseline_formula),
+    formula_text(engineered_formula),
+    formula_text(interaction_formula)
+  ),
+  validation_accuracy = c(
+    baseline_accuracy,
+    engineered_accuracy,
+    interaction_accuracy
+  )
+) %>%
+  arrange(desc(validation_accuracy))
+
+model_comparison
+```
+
+```{r}
+model_comparison %>%
+  ggplot(aes(x = reorder(model, validation_accuracy), y = validation_accuracy)) +
+  geom_col(fill = "#2f6f73") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    title = "Validation Accuracy by Model",
+    x = NULL,
+    y = "Validation accuracy"
+  )
+```
+
+The best model is the one with the highest validation accuracy, not necessarily the most complicated one.
+
+For learning, the most important comparison is:
+
+- If engineered features improve accuracy, they captured useful structure from the EDA.
+- If interactions improve accuracy, the relationship between predictors and survival is not purely additive.
+- If a more complex model performs worse, it may be overfitting the analysis split.
+
+## Final Model And Kaggle Submission
+
+For the final Kaggle submission, we fit the best validation formula on the full `train.csv` data. This uses all available labeled data after we have used validation to choose a model.
+
+```{r}
+best_model_name <- model_comparison$model[1]
+
+best_formula <- if (best_model_name == "Baseline logistic regression") {
+  baseline_formula
+} else if (best_model_name == "Logistic regression + engineered features") {
+  engineered_formula
+} else {
+  interaction_formula
+}
+
+tibble(
+  selected_model = best_model_name,
+  selected_formula = formula_text(best_formula)
+)
+
+full_age_median <- median(train_raw$Age, na.rm = TRUE)
+full_fare_median <- median(train_raw$Fare, na.rm = TRUE)
+
+train_final <- prepare_titanic_data(
+  train_raw,
+  age_median = full_age_median,
+  fare_median = full_fare_median
+)
+
+test_final <- prepare_titanic_data(
+  test_raw,
+  age_median = full_age_median,
+  fare_median = full_fare_median
+)
+
+final_model <- glm(
+  best_formula,
+  data = train_final,
+  family = "binomial"
+)
+
+test_predicted_probability <- predict(
+  final_model,
+  newdata = test_final,
+  type = "response"
+)
+
+submission_v2 <- tibble(
+  PassengerId = test_raw$PassengerId,
+  Survived = if_else(test_predicted_probability >= 0.5, 1, 0)
+)
+
+write_csv(submission_v2, "outputs/submission_v2.csv")
+
+submission_v2 %>%
+  slice_head(n = 10)
+```
+
+The file `outputs/submission_v2.csv` is ready to upload to Kaggle.
